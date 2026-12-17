@@ -3,6 +3,7 @@ package com.pedidos360.carrito;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pedidos360.carrito.repository.CheckoutOperacionRepository;
 import com.pedidos360.carrito.checkout.CheckoutService;
+import com.pedidos360.carrito.checkout.CuponesInterno;
 import com.pedidos360.carrito.controller.CarritoController;
 import com.pedidos360.carrito.controller.CatalogoPrecios;
 import com.pedidos360.carrito.messaging.InteraccionEvent;
@@ -22,6 +23,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -53,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.times;
@@ -84,6 +87,7 @@ class CheckoutPostgresTest {
   @Autowired ApplicationEvents events;
 
   @MockBean CatalogoPrecios catalogoPrecios;
+  @MockBean CuponesInterno cuponesInterno;
   @MockBean RabbitTemplate rabbitTemplate;
 
   @DynamicPropertySource
@@ -114,6 +118,11 @@ class CheckoutPostgresTest {
 
   private Carrito nuevoCarrito() {
     return carritoRepository.save(new Carrito(USUARIO));
+  }
+
+  private void cuponReservado(String codigo, int descuentoPct) {
+    when(cuponesInterno.reservar(any(), eq(codigo)))
+        .thenReturn(new CuponesInterno.Reserva(codigo, descuentoPct));
   }
 
   private CarritoItem nuevoItem(Carrito carrito, long precio, int stock) {
@@ -187,6 +196,7 @@ class CheckoutPostgresTest {
   void mismaClaveOtraCompraDevuelve409() {
     Carrito carrito = nuevoCarrito();
     nuevoItem(carrito, 19990L, 10);
+    cuponReservado("TEST10", 10);
     String clave = UUID.randomUUID().toString();
     service.checkout(USUARIO, EMAIL, "TEST10", clave);
 
@@ -319,6 +329,7 @@ class CheckoutPostgresTest {
   void eventosDeAplicacionSoloEnOperacionNueva() {
     Carrito carrito = nuevoCarrito();
     nuevoItem(carrito, 19990L, 10);
+    cuponReservado("TEST10", 10);
     String clave = UUID.randomUUID().toString();
     SecurityContextHolder.getContext().setAuthentication(
         new JwtAuthenticationToken(jwt(), java.util.List.of(new SimpleGrantedAuthority("ROLE_Cliente"))));
@@ -328,6 +339,26 @@ class CheckoutPostgresTest {
 
     controller.checkout(jwt(), "TEST10", EMAIL, clave);
     assertEquals(2, events.stream(InteraccionEvent.class).count());
+  }
+
+  @Test
+  void rollbackTrasReservarCupónLiberaElHold() {
+    Carrito carrito = nuevoCarrito();
+    nuevoItem(carrito, 19990L, 10);
+    cuponReservado("TEST10", 10);
+    AtomicReference<UUID> ordenId = new AtomicReference<>();
+
+    new TransactionTemplate(transactionManager).execute(status -> {
+      ordenId.set((UUID) service.checkout(USUARIO, EMAIL, "TEST10", UUID.randomUUID().toString())
+          .respuesta().get("ordenId"));
+      status.setRollbackOnly();
+      return null;
+    });
+
+    assertEquals(0, operacionRepository.count());
+    assertEquals(0, outboxRepository.count());
+    assertEquals(1, itemRepository.findByCarritoId(carrito.getId()).size());
+    verify(cuponesInterno).liberar(ordenId.get());
   }
 
   @Test
