@@ -2,6 +2,7 @@ package com.pedidos360.carrito;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pedidos360.carrito.checkout.CheckoutOperacion;
+import com.pedidos360.carrito.checkout.CuponesInterno;
 import com.pedidos360.carrito.repository.CheckoutOperacionRepository;
 import com.pedidos360.carrito.checkout.CheckoutService;
 import com.pedidos360.carrito.controller.CatalogoPrecios;
@@ -12,6 +13,7 @@ import com.pedidos360.carrito.model.Carrito;
 import com.pedidos360.carrito.model.CarritoItem;
 import com.pedidos360.carrito.repository.CarritoItemRepository;
 import com.pedidos360.carrito.repository.CarritoRepository;
+import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -31,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -49,6 +52,7 @@ class CheckoutServiceTest {
   @Mock CheckoutOperacionRepository operacionRepository;
   @Mock OrdenOutboxRepository outboxRepository;
   @Mock CatalogoPrecios catalogoPrecios;
+  @Mock CuponesInterno cuponesInterno;
 
   private final ObjectMapper mapper = new ObjectMapper();
   private CheckoutService service;
@@ -56,7 +60,7 @@ class CheckoutServiceTest {
   @BeforeEach
   void setUp() {
     service = new CheckoutService(carritoRepository, itemRepository, operacionRepository,
-        outboxRepository, catalogoPrecios, mapper);
+        outboxRepository, catalogoPrecios, cuponesInterno, mapper);
   }
 
   private Carrito carrito() {
@@ -100,7 +104,7 @@ class CheckoutServiceTest {
         () -> service.checkout(USUARIO, EMAIL, null, "clave-estable-123"));
 
     assertEquals(HttpStatus.BAD_REQUEST, status(ex).getStatusCode());
-    verifyNoInteractions(carritoRepository, itemRepository, operacionRepository, outboxRepository, catalogoPrecios);
+    verifyNoInteractions(carritoRepository, itemRepository, operacionRepository, outboxRepository, catalogoPrecios, cuponesInterno);
   }
 
   @Test
@@ -111,6 +115,8 @@ class CheckoutServiceTest {
     conCarrito(c, ci);
     catalogo(productoId, 19990L, 5);
     guardaRepositorios();
+    when(cuponesInterno.reservar(any(), eq("TEST10")))
+        .thenReturn(new CuponesInterno.Reserva("TEST10", 10));
 
     CheckoutService.Result resultado = service.checkout(USUARIO, EMAIL, "TEST10", null);
 
@@ -128,8 +134,13 @@ class CheckoutServiceTest {
     assertEquals(evento.ordenId(), outbox.getValue().getId());
     assertEquals(outbox.getValue().getId(), resultado.respuesta().get("ordenId"));
     assertEquals("PENDIENTE", outbox.getValue().getEstado());
-    assertEquals(19990L * 2, resultado.respuesta().get("totalClp"));
-    assertEquals(8, resultado.respuesta().size());
+    assertEquals(39980L, resultado.respuesta().get("subtotalClp"));
+    assertEquals(3998L, resultado.respuesta().get("descuentoClp"));
+    assertEquals(35982L, resultado.respuesta().get("totalClp"));
+    assertEquals("TEST10", resultado.respuesta().get("codigoCupon"));
+    assertEquals(35982L, evento.totalClp());
+    assertEquals(19990L, evento.items().get(0).precioUnitarioClp());
+    assertEquals(10, resultado.respuesta().size());
     verify(itemRepository).deleteAllById(List.of(ci.getId()));
   }
 
@@ -274,9 +285,185 @@ class CheckoutServiceTest {
     ArgumentCaptor<CheckoutOperacion> operacion = ArgumentCaptor.forClass(CheckoutOperacion.class);
     verify(operacionRepository).save(operacion.capture());
     Map<?, ?> snapshot = mapper.readValue(operacion.getValue().getSnapshotJson(), Map.class);
-    assertEquals(5, snapshot.size());
+    assertEquals(7, snapshot.size());
     assertTrue(snapshot.keySet().containsAll(List.of(
-        "carritoId", "items", "totalClp", "emailComprador", "codigoCupon")));
+        "carritoId", "items", "subtotalClp", "descuentoClp", "totalClp", "emailComprador", "codigoCupon")));
     assertThat(snapshot.toString()).doesNotContain("ordenId", "eventoId", "token");
+  }
+
+  private void cuponReservado(String codigo, int descuentoPct) {
+    when(cuponesInterno.reservar(any(), eq(codigo)))
+        .thenReturn(new CuponesInterno.Reserva(codigo, descuentoPct));
+  }
+
+  @Test
+  void cuponRedondeaDescuentoHaciaAbajoYEventoLlevaNetoConPrecioOriginal() throws Exception {
+    Carrito c = carrito();
+    UUID productoId = UUID.randomUUID();
+    conCarrito(c, item(c.getId(), productoId, 3, 1L));
+    catalogo(productoId, 9999L, 10);
+    guardaRepositorios();
+    cuponReservado("REDONDO33", 33);
+
+    CheckoutService.Result resultado = service.checkout(USUARIO, EMAIL, "REDONDO33", null);
+
+    assertEquals(29997L, resultado.respuesta().get("subtotalClp"));
+    assertEquals(9899L, resultado.respuesta().get("descuentoClp"));
+    assertEquals(20098L, resultado.respuesta().get("totalClp"));
+    ArgumentCaptor<OrdenOutbox> outbox = ArgumentCaptor.forClass(OrdenOutbox.class);
+    verify(outboxRepository).save(outbox.capture());
+    OrdenCreadaEvent evento = mapper.readValue(outbox.getValue().getPayloadJson(), OrdenCreadaEvent.class);
+    assertEquals(20098L, evento.totalClp());
+    assertEquals(9999L, evento.items().get(0).precioUnitarioClp());
+    ArgumentCaptor<UUID> ordenReservada = ArgumentCaptor.forClass(UUID.class);
+    verify(cuponesInterno).reservar(ordenReservada.capture(), eq("REDONDO33"));
+    assertEquals(resultado.respuesta().get("ordenId"), ordenReservada.getValue());
+    verify(cuponesInterno, never()).liberar(any());
+  }
+
+  @Test
+  void sinCuponSubtotalEsTotalYDescuentoCero() {
+    Carrito c = carrito();
+    UUID productoId = UUID.randomUUID();
+    conCarrito(c, item(c.getId(), productoId, 2, 19990L));
+    catalogo(productoId, 19990L, 5);
+    guardaRepositorios();
+
+    CheckoutService.Result resultado = service.checkout(USUARIO, EMAIL, null, null);
+
+    assertEquals(39980L, resultado.respuesta().get("subtotalClp"));
+    assertEquals(0L, resultado.respuesta().get("descuentoClp"));
+    assertEquals(39980L, resultado.respuesta().get("totalClp"));
+    assertEquals(null, resultado.respuesta().get("codigoCupon"));
+    verifyNoInteractions(cuponesInterno);
+  }
+
+  @Test
+  void replayConCuponNoReservaDeNuevoNiLibera() {
+    Carrito c = carrito();
+    UUID productoId = UUID.randomUUID();
+    conCarrito(c, item(c.getId(), productoId, 2, 19990L));
+    catalogo(productoId, 19990L, 5);
+    guardaRepositorios();
+    cuponReservado("TEST10", 10);
+    UUID clave = UUID.randomUUID();
+
+    CheckoutService.Result primera = service.checkout(USUARIO, EMAIL, "TEST10", clave.toString());
+    ArgumentCaptor<CheckoutOperacion> operacion = ArgumentCaptor.forClass(CheckoutOperacion.class);
+    verify(operacionRepository).save(operacion.capture());
+    when(operacionRepository.findByUsuarioIdAndIdempotencyKey(USUARIO, clave.toString()))
+        .thenReturn(Optional.of(operacion.getValue()));
+
+    CheckoutService.Result segunda = service.checkout(USUARIO, EMAIL, "TEST10", clave.toString());
+
+    assertFalse(segunda.nueva());
+    assertEquals(3998L, ((Number) segunda.respuesta().get("descuentoClp")).longValue());
+    assertEquals(35982L, ((Number) segunda.respuesta().get("totalClp")).longValue());
+    verify(cuponesInterno, times(1)).reservar(any(), eq("TEST10"));
+    verify(cuponesInterno, never()).liberar(any());
+    verify(outboxRepository, times(1)).save(any());
+  }
+
+  @Test
+  void cuponInvalidoDevuelve400SinPersistirNiLiberar() {
+    Carrito c = carrito();
+    UUID productoId = UUID.randomUUID();
+    conCarrito(c, item(c.getId(), productoId, 1, 19990L));
+    catalogo(productoId, 19990L, 5);
+    when(cuponesInterno.reservar(any(), eq("MALO")))
+        .thenThrow(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Cupón inválido"));
+
+    ResponseStatusException ex = assertThrows(ResponseStatusException.class,
+        () -> service.checkout(USUARIO, EMAIL, "MALO", null));
+
+    assertEquals(HttpStatus.BAD_REQUEST, status(ex).getStatusCode());
+    verify(operacionRepository, never()).save(any());
+    verify(outboxRepository, never()).save(any());
+    verify(itemRepository, never()).deleteAllById(any());
+    verify(cuponesInterno, never()).liberar(any());
+  }
+
+  @Test
+  void sinIntegracionCuponesFallaCerradoCon503SinPersistir() {
+    CheckoutService sinIntegracion = new CheckoutService(carritoRepository, itemRepository,
+        operacionRepository, outboxRepository, catalogoPrecios,
+        new CuponesInterno("http://localhost:8088", ""), mapper);
+    Carrito c = carrito();
+    UUID productoId = UUID.randomUUID();
+    conCarrito(c, item(c.getId(), productoId, 1, 19990L));
+    catalogo(productoId, 19990L, 5);
+
+    ResponseStatusException ex = assertThrows(ResponseStatusException.class,
+        () -> sinIntegracion.checkout(USUARIO, EMAIL, "TEST10", null));
+
+    assertEquals(HttpStatus.SERVICE_UNAVAILABLE, status(ex).getStatusCode());
+    verify(operacionRepository, never()).save(any());
+    verify(outboxRepository, never()).save(any());
+    verify(itemRepository, never()).deleteAllById(any());
+  }
+
+  @Test
+  void descuentoTotalNoCreaOrdenEnCeroYLiberaReserva() {
+    Carrito c = carrito();
+    UUID productoId = UUID.randomUUID();
+    conCarrito(c, item(c.getId(), productoId, 1, 19990L));
+    catalogo(productoId, 19990L, 5);
+    cuponReservado("TOTAL100", 100);
+
+    ResponseStatusException ex = assertThrows(ResponseStatusException.class,
+        () -> service.checkout(USUARIO, EMAIL, "TOTAL100", null));
+
+    assertEquals(HttpStatus.BAD_REQUEST, status(ex).getStatusCode());
+    verify(cuponesInterno, times(1)).liberar(any());
+    verify(operacionRepository, never()).save(any());
+    verify(outboxRepository, never()).save(any());
+    verify(itemRepository, never()).deleteAllById(any());
+  }
+
+  @Test
+  void falloTrasReservarLiberaYReintentoConMismaClaveUsaMismoOrdenId() {
+    Carrito c = carrito();
+    UUID productoId = UUID.randomUUID();
+    conCarrito(c, item(c.getId(), productoId, 2, 19990L));
+    catalogo(productoId, 19990L, 5);
+    when(operacionRepository.save(any(CheckoutOperacion.class))).thenAnswer(i -> i.getArgument(0));
+    cuponReservado("TEST10", 10);
+    UUID clave = UUID.randomUUID();
+    when(outboxRepository.save(any(OrdenOutbox.class)))
+        .thenThrow(new IllegalStateException("fallo de persistencia"));
+
+    assertThrows(IllegalStateException.class,
+        () -> service.checkout(USUARIO, EMAIL, "TEST10", clave.toString()));
+
+    ArgumentCaptor<UUID> liberada = ArgumentCaptor.forClass(UUID.class);
+    verify(cuponesInterno).liberar(liberada.capture());
+
+    when(outboxRepository.save(any(OrdenOutbox.class))).thenAnswer(i -> i.getArgument(0));
+    CheckoutService.Result resultado = service.checkout(USUARIO, EMAIL, "TEST10", clave.toString());
+
+    assertEquals(liberada.getValue(), resultado.respuesta().get("ordenId"));
+    ArgumentCaptor<UUID> reservadas = ArgumentCaptor.forClass(UUID.class);
+    verify(cuponesInterno, times(2)).reservar(reservadas.capture(), eq("TEST10"));
+    assertEquals(reservadas.getAllValues().get(0), reservadas.getAllValues().get(1));
+    verify(cuponesInterno, times(1)).liberar(any());
+  }
+
+  @Test
+  void descuentoConSubtotalMaximoNoDesborda() {
+    Carrito c = carrito();
+    UUID productoId = UUID.randomUUID();
+    conCarrito(c, item(c.getId(), productoId, 1, 1L));
+    catalogo(productoId, Long.MAX_VALUE, 3);
+    guardaRepositorios();
+    cuponReservado("GRANDE99", 99);
+
+    CheckoutService.Result resultado = service.checkout(USUARIO, EMAIL, "GRANDE99", null);
+
+    long esperado = BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.valueOf(99))
+        .divide(BigInteger.valueOf(100)).longValueExact();
+    assertEquals(Long.MAX_VALUE, resultado.respuesta().get("subtotalClp"));
+    assertEquals(esperado, resultado.respuesta().get("descuentoClp"));
+    assertEquals(Long.MAX_VALUE - esperado, resultado.respuesta().get("totalClp"));
+    assertTrue(((Number) resultado.respuesta().get("totalClp")).longValue() > 0);
   }
 }

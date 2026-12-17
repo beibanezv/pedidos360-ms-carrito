@@ -22,7 +22,7 @@ mvn spring-boot:run           # :8082
 - `POST /carrito/items` — agrega `{productoId, cantidad, precioUnitarioClp?}`
 - `PUT /carrito/items/{id}` — actualiza cantidad/precio
 - `DELETE /carrito/items/{id}` — borra item
-- `POST /carrito/checkout` — consulta el precio vigente de cada producto, registra la orden y vacía el carrito (devuelve `totalClp`). Si el catálogo no responde, devuelve 503 sin vaciar el carrito.
+- `POST /carrito/checkout` — consulta el precio vigente de cada producto, registra la orden y vacía el carrito (devuelve `subtotalClp`, `descuentoClp` y `totalClp` neto; el evento `orden.creada` lleva el neto y los precios unitarios originales). Si el catálogo no responde, devuelve 503 sin vaciar el carrito. Con `codigoCupon` reserva primero el descuento en ms-cupones (`CUPONES_URL`, default `http://localhost:8088`); sin `CUPONES_INTERNAL_TOKEN` la orden con cupón se rechaza con 503. Un cupón que deja el total en cero se rechaza con 400 explicando el motivo (Webpay exige monto positivo). La liberación de la reserva tras rollback es best-effort e idempotente; si el `DELETE` a ms-cupones falla, queda un uso retenido recuperable manualmente (ver README de ms-cupones), no hay consistencia distribuida total.
 
 Escritura protegida con `SCOPE_Carrito.ReadWrite` (o `ROLE_Cliente`/`ROLE_Admin`) vía `@PreAuthorize` (`SecurityConfig.java` + `@EnableMethodSecurity` en `CarritoController.java`). Lectura solo requiere JWT válido.
 
